@@ -102,19 +102,7 @@ impl ApiClient {
             .await
             .map_err(|error| format!("无法连接 PortViewer 局域网 API：{error}"))?;
         let status = response.status();
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_RESPONSE_BYTES)
-        {
-            return Err("PortViewer API 响应超过 4 MiB 安全上限".to_string());
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| format!("无法读取 PortViewer API 响应：{error}"))?;
-        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err("PortViewer API 响应超过 4 MiB 安全上限".to_string());
-        }
+        let bytes = read_response_limited(response).await?;
         if !status.is_success() {
             let message = serde_json::from_slice::<ApiErrorEnvelope>(&bytes)
                 .map(|body| format!("{}：{}", body.code, body.error))
@@ -134,6 +122,31 @@ impl ApiClient {
             .map_err(|error| format!("无法构造 PortViewer API 地址：{error}"))
     }
 }
+
+async fn read_response_limited(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_RESPONSE_BYTES)
+    {
+        return Err("PortViewer API 响应超过 4 MiB 安全上限".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("无法读取 PortViewer API 响应：{error}"))?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES as usize - bytes.len() {
+            return Err("PortViewer API 响应超过 4 MiB 安全上限".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[path = "client_optimization_tests.rs"]
+mod optimization_tests;
 
 #[derive(serde::Deserialize)]
 struct ApiErrorEnvelope {

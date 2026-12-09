@@ -7,7 +7,7 @@ const root = resolve(import.meta.dirname, "..");
 const tauriRoot = resolve(root, "src-tauri");
 
 function runCargo(args, extraEnvironment = {}) {
-  return spawnSync("cargo", args, {
+  return spawnSync("cargo", [args[0], "--locked", ...args.slice(1)], {
     cwd: tauriRoot,
     encoding: "utf8",
     env: { ...process.env, ...extraEnvironment },

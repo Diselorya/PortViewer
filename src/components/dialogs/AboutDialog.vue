@@ -6,7 +6,7 @@ import { PRODUCT_VERSION } from "../../domain/appMetadata";
 import { useI18n } from "../../i18n";
 
 const store = useAppStore();
-const { locale } = useI18n();
+const { locale, t } = useI18n();
 const diagnostic = computed(() =>
   [
     `PortViewer ${PRODUCT_VERSION}`,
@@ -57,13 +57,7 @@ async function copyDiagnostic() {
           }}</small>
         </div>
       </div>
-      <p>
-        {{
-          locale === "zh-CN"
-            ? "扫描结果只保存在内存中；应用默认不联网，不保存端口或进程历史。"
-            : "Scan results remain in memory; by default the app makes no network requests and stores no port or process history."
-        }}
-      </p>
+      <p>{{ t("privacyText") }}</p>
       <pre>{{ diagnostic }}</pre>
     </div>
     <template #footer>

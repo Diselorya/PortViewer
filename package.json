@@ -1,7 +1,7 @@
 {
   "name": "portviewer",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Diselorya/PortViewer.git"
@@ -24,17 +24,17 @@
     "format": "prettier --write \"src/**/*.{ts,vue,css}\" \"scripts/**/*.mjs\" \"*.{ts,json}\"",
     "format:check": "prettier --check \"src/**/*.{ts,vue,css}\" \"scripts/**/*.mjs\" \"*.{ts,json}\"",
     "build": "npm run identity:generate && npm run typecheck:raw && vite build && npm run identity:finalize",
-    "build:desktop": "tauri build --no-bundle --features custom-protocol",
-    "dev:web": "npm run build && cargo run --manifest-path web-service/Cargo.toml -- --assets dist",
-    "build:web": "npm run build && cargo build --release --manifest-path web-service/Cargo.toml",
-    "test:web": "cargo test --manifest-path web-service/Cargo.toml",
+    "build:desktop": "tauri build --no-bundle --features custom-protocol -- --locked",
+    "dev:web": "npm run build && cargo run --locked --manifest-path web-service/Cargo.toml -- --assets dist",
+    "build:web": "npm run build && cargo build --locked --release --manifest-path web-service/Cargo.toml",
+    "test:web": "cargo test --locked --manifest-path web-service/Cargo.toml",
     "test:lan-interfaces": "node scripts/test-lan-interfaces.mjs",
     "test:linux-deployment": "node scripts/test-linux-deployment.mjs",
-    "test:release": "node --test scripts/release.test.mjs",
+    "test:release": "node --test scripts/*.test.mjs",
     "test:webgui-e2e": "playwright test",
     "build:installer": "npm run build:installer:online",
-    "build:installer:online": "tauri build --features custom-protocol --bundles nsis --config src-tauri/tauri.online.conf.json",
-    "build:installer:offline": "tauri build --features custom-protocol --bundles msi --config src-tauri/tauri.offline.conf.json",
+    "build:installer:online": "tauri build --features custom-protocol --bundles nsis --config src-tauri/tauri.online.conf.json -- --locked",
+    "build:installer:offline": "tauri build --features custom-protocol --bundles msi --config src-tauri/tauri.offline.conf.json -- --locked",
     "release": "node scripts/release.mjs",
     "preview": "vite preview",
     "tauri": "tauri"

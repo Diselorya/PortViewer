@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::str::FromStr;
@@ -62,6 +62,13 @@ pub enum PortProtocol {
 }
 
 impl PortProtocol {
+    fn index(self) -> usize {
+        match self {
+            Self::Tcp => 0,
+            Self::Udp => 1,
+        }
+    }
+
     fn contract_name(self) -> &'static str {
         match self {
             Self::Tcp => "Tcp",
@@ -214,29 +221,65 @@ pub fn check_ports(
     selector: ProtocolSelector,
     detailed: bool,
 ) -> CheckResponse {
+    // Index only requested endpoints in one pass. Basic queries deliberately
+    // retain counts rather than clone potentially sensitive endpoint payloads.
+    let mut requested = HashMap::with_capacity(ports.len());
+    for port in &ports {
+        requested
+            .entry(*port)
+            .or_insert_with(|| [EndpointSummary::default(), EndpointSummary::default()]);
+    }
+    let single_port = (requested.len() == 1).then(|| ports[0]);
+    let candidate_entries = if ports.is_empty() {
+        &[][..]
+    } else {
+        snapshot.entries.as_slice()
+    };
+    for entry in candidate_entries {
+        let Some(port) = entry.get("local_port").and_then(Value::as_u64) else {
+            continue;
+        };
+        if single_port.is_some_and(|wanted| u64::from(wanted) != port) {
+            continue;
+        }
+        let Ok(port) = u16::try_from(port) else {
+            continue;
+        };
+        let Some(summaries) = requested.get_mut(&port) else {
+            continue;
+        };
+        let protocol = match entry.get("protocol").and_then(Value::as_str) {
+            Some("Tcp") => PortProtocol::Tcp,
+            Some("Udp") => PortProtocol::Udp,
+            _ => continue,
+        };
+        if !selector.protocols().contains(&protocol) {
+            continue;
+        }
+        let summary = &mut summaries[protocol.index()];
+        summary.count += 1;
+        if detailed {
+            summary.listening |= entry.get("state").and_then(Value::as_str) == Some("Listen");
+            summary.endpoints.push(entry);
+        }
+    }
+    let completeness = [
+        protocol_is_complete(snapshot, PortProtocol::Tcp),
+        protocol_is_complete(snapshot, PortProtocol::Udp),
+    ];
     let mut results = Vec::with_capacity(ports.len() * selector.protocols().len());
     for port in &ports {
         for protocol in selector.protocols() {
-            let endpoints = snapshot
-                .entries
-                .iter()
-                .filter(|entry| entry_matches(entry, *port, *protocol))
-                .cloned()
-                .collect::<Vec<_>>();
-            let complete = protocol_is_complete(snapshot, *protocol);
-            let status = if !endpoints.is_empty() {
+            let summary = &requested[port][protocol.index()];
+            let status = if summary.count > 0 {
                 OccupancyStatus::Occupied
-            } else if complete {
+            } else if completeness[protocol.index()] {
                 OccupancyStatus::Available
             } else {
                 OccupancyStatus::Indeterminate
             };
-            let is_listening = (detailed && status != OccupancyStatus::Indeterminate).then(|| {
-                *protocol == PortProtocol::Udp
-                    || endpoints
-                        .iter()
-                        .any(|entry| entry.get("state").and_then(Value::as_str) == Some("Listen"))
-            });
+            let is_listening = (detailed && status != OccupancyStatus::Indeterminate)
+                .then(|| *protocol == PortProtocol::Udp || summary.listening);
             results.push(PortStatus {
                 port: *port,
                 protocol: *protocol,
@@ -246,9 +289,15 @@ pub fn check_ports(
                     OccupancyStatus::Available => Some(false),
                     OccupancyStatus::Indeterminate => None,
                 },
-                endpoint_count: detailed.then_some(endpoints.len()),
+                endpoint_count: detailed.then_some(summary.count),
                 is_listening,
-                endpoints: detailed.then_some(endpoints),
+                endpoints: detailed.then(|| {
+                    summary
+                        .endpoints
+                        .iter()
+                        .map(|entry| (*entry).clone())
+                        .collect()
+                }),
             });
         }
     }
@@ -265,12 +314,19 @@ pub fn check_ports(
             && selector
                 .protocols()
                 .iter()
-                .all(|protocol| protocol_is_complete(snapshot, *protocol)),
+                .all(|protocol| completeness[protocol.index()]),
         requested_ports: ports,
         requested_protocol: selector,
         results,
         scan_warnings: detailed.then(|| snapshot.warnings.clone()),
     }
+}
+
+#[derive(Default)]
+struct EndpointSummary<'a> {
+    count: usize,
+    listening: bool,
+    endpoints: Vec<&'a Value>,
 }
 
 pub fn validate_free_request(request: &FreePortRequest) -> Result<(), String> {
@@ -355,6 +411,7 @@ fn parse_port(value: &str, source: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("端口必须在 1..65535 范围内：{source}"))
 }
 
+#[cfg(test)]
 fn entry_matches(entry: &Value, port: u16, protocol: PortProtocol) -> bool {
     entry.get("local_port").and_then(Value::as_u64) == Some(u64::from(port))
         && entry.get("protocol").and_then(Value::as_str) == Some(protocol.contract_name())
@@ -371,12 +428,17 @@ fn entry_port_and_protocol(entry: &Value) -> Option<(u16, PortProtocol)> {
 }
 
 fn protocol_is_complete(snapshot: &Snapshot, protocol: PortProtocol) -> bool {
-    let scopes = snapshot
+    let mut count = 0;
+    let mut complete = true;
+    for scope in snapshot
         .scopes
         .iter()
         .filter(|scope| scope.protocol == protocol.contract_name())
-        .collect::<Vec<_>>();
-    scopes.len() >= 2 && scopes.iter().all(|scope| scope.status == "Complete")
+    {
+        count += 1;
+        complete &= scope.status == "Complete";
+    }
+    count >= 2 && complete
 }
 
 fn port_can_bind(port: u16, selector: ProtocolSelector) -> bool {
@@ -433,6 +495,10 @@ const fn default_free_start() -> u16 {
 const fn default_free_end() -> u16 {
     DEFAULT_FREE_END
 }
+
+#[cfg(test)]
+#[path = "ports_optimization_tests.rs"]
+mod optimization_tests;
 
 #[cfg(test)]
 mod tests {

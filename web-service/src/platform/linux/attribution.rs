@@ -8,7 +8,8 @@ use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -116,13 +117,12 @@ pub fn read_process(pid: u32, name: &str, exe: Option<&str>) -> Process {
     };
     let parent_pid = property("PPid:").unwrap_or_default();
     let user_home = property("Uid:").and_then(user_home);
-    let npm_script = npm_script_from_ancestors(parent_pid);
     let limited = command.is_err()
         || cgroup.is_err()
         || cwd.is_none()
         || proc_exe.is_none()
         || root.is_none();
-    Process {
+    let mut process = Process {
         pid,
         name: name.to_owned(),
         exe: proc_exe.or_else(|| exe.map(PathBuf::from)),
@@ -143,10 +143,26 @@ pub fn read_process(pid: u32, name: &str, exe: Option<&str>) -> Process {
         user_service,
         container_id,
         user_home,
-        npm_script,
+        npm_script: None,
         limited,
-    }
+    };
+    process.npm_script = read_runtime_npm_script(&process, parent_pid, npm_script_from_ancestors);
+    process
 }
+
+fn read_runtime_npm_script(
+    process: &Process,
+    parent_pid: u32,
+    read_ancestors: impl FnOnce(u32) -> Option<String>,
+) -> Option<String> {
+    // Only runtime() consumes npm evidence. Ordinary system programs must not
+    // trigger four generations of unrelated /proc command/status reads.
+    runtime_name(process).and_then(|_| read_ancestors(parent_pid))
+}
+
+#[cfg(test)]
+#[path = "attribution_optimization_tests.rs"]
+mod optimization_tests;
 
 fn parse_cgroup(value: &str) -> (Option<String>, bool, Option<String>) {
     let mut service = None;
@@ -358,15 +374,14 @@ fn run_path(path: &Path, args: &[String]) -> Result<Vec<u8>, CommandError> {
         .spawn()
         .map_err(|_| CommandError::Failed)?;
     let stdout = child.stdout.take().ok_or(CommandError::Failed)?;
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take(OUTPUT_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = sender.send(result);
-    });
+    let reader = match CommandReader::spawn(stdout) {
+        Ok(reader) => reader,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CommandError::Failed);
+        }
+    };
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -385,7 +400,8 @@ fn run_path(path: &Path, args: &[String]) -> Result<Vec<u8>, CommandError> {
     // A successful CLI may have spawned a child that inherited stdout. Include
     // pipe draining in the same deadline instead of joining indefinitely.
     let remaining = Duration::from_millis(1500).saturating_sub(started.elapsed());
-    let bytes = receiver
+    let bytes = reader
+        .output
         .recv_timeout(remaining)
         .map_err(|_| CommandError::Timeout)?
         .map_err(|_| CommandError::Failed)?;
@@ -396,6 +412,86 @@ fn run_path(path: &Path, args: &[String]) -> Result<Vec<u8>, CommandError> {
         return Err(CommandError::Failed);
     }
     Ok(bytes)
+}
+
+struct CommandReader {
+    output: mpsc::Receiver<io::Result<Vec<u8>>>,
+    cancelled: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CommandReader {
+    fn spawn(mut stdout: std::process::ChildStdout) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let descriptor = stdout.as_raw_fd();
+            // This descriptor belongs solely to our pipe reader. Nonblocking
+            // mode prevents a descendant's inherited write end from trapping
+            // a scanner thread after the command deadline has expired.
+            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+            if flags < 0
+                || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader_cancelled = Arc::clone(&cancelled);
+        let (sender, output) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = read_command_output(&mut stdout, &reader_cancelled);
+            let _ = sender.send(result);
+        });
+        Ok(Self {
+            output,
+            cancelled,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for CommandReader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            #[cfg(target_os = "linux")]
+            let _ = handle.join();
+            #[cfg(not(target_os = "linux"))]
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn read_command_output(reader: &mut impl Read, cancelled: &AtomicBool) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "probe cancelled",
+            ));
+        }
+        let remaining = (OUTPUT_LIMIT + 1) as usize - bytes.len();
+        let length = buffer.len().min(remaining);
+        match reader.read(&mut buffer[..length]) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => {
+                bytes.extend_from_slice(&buffer[..read]);
+                if bytes.len() as u64 > OUTPUT_LIMIT {
+                    return Ok(bytes);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn strings(args: &[&str]) -> Vec<String> {

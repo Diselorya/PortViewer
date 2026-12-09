@@ -84,20 +84,20 @@ jobs:
 
       - name: Run Rust tests
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --locked
 
       - name: Run Clippy
         working-directory: src-tauri
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Check WebGUI Rust formatting
         run: cargo fmt --manifest-path web-service/Cargo.toml --all -- --check
 
       - name: Run WebGUI Rust tests
-        run: cargo test --manifest-path web-service/Cargo.toml
+        run: cargo test --locked --manifest-path web-service/Cargo.toml
 
       - name: Build WebGUI debug binary for interface E2E
-        run: cargo build --manifest-path web-service/Cargo.toml
+        run: cargo build --locked --manifest-path web-service/Cargo.toml
 
       - name: Test LAN API, CLI and MCP interfaces
         run: npm run test:lan-interfaces
@@ -109,7 +109,7 @@ jobs:
         run: npm run test:webgui-e2e
 
       - name: Run WebGUI Clippy
-        run: cargo clippy --manifest-path web-service/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path web-service/Cargo.toml --all-targets -- -D warnings
 
       - name: Build bound desktop release
         run: npm run build:desktop
@@ -120,7 +120,7 @@ jobs:
   web-linux:
     name: Linux / WebGUI
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       PORTVIEWER_KNOWLEDGE_OFFLINE: "1"
       PORTVIEWER_KNOWLEDGE_DIR: ${{ github.workspace }}/.tmp/knowledge-ci
@@ -149,10 +149,10 @@ jobs:
         run: cargo fmt --manifest-path web-service/Cargo.toml --all -- --check
 
       - name: Test Linux WebGUI
-        run: cargo test --manifest-path web-service/Cargo.toml
+        run: cargo test --locked --manifest-path web-service/Cargo.toml
 
       - name: Build Linux WebGUI debug binary for interface E2E
-        run: cargo build --manifest-path web-service/Cargo.toml
+        run: cargo build --locked --manifest-path web-service/Cargo.toml
 
       - name: Test Linux systemd sandbox and process attribution
         run: npm run test:linux-deployment -- --integration
@@ -167,7 +167,21 @@ jobs:
         run: npm run test:webgui-e2e
 
       - name: Lint Linux WebGUI
-        run: cargo clippy --manifest-path web-service/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path web-service/Cargo.toml --all-targets -- -D warnings
 
       - name: Build Linux WebGUI release
-        run: cargo build --release --manifest-path web-service/Cargo.toml
+        run: cargo build --locked --release --manifest-path web-service/Cargo.toml
+
+      - name: Measure batch API equivalence and performance
+        shell: bash
+        run: |
+          cargo test --release --locked --manifest-path web-service/Cargo.toml ports::optimization_tests::should_measure_equivalent_batch_index_against_the_frozen_v140_algorithm -- --exact --ignored --nocapture --test-threads=1 | tee batch-performance.log
+          node scripts/benchmarks/verify-batch-performance.mjs batch-performance.log
+
+      - name: Preserve batch API measurement evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: batch-api-performance-${{ github.sha }}
+          path: batch-performance.log
+          if-no-files-found: warn

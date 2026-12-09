@@ -6,22 +6,20 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use super::table::{query_rows, TableRow};
-use super::types::{ConnectionState, EndpointIdentity, IpVersion, PortEntry, Protocol};
+use super::types::{
+    ConnectionState, EndpointIdentity, IpVersion, PortEntry, ProcessStatus, Protocol,
+};
 use crate::error::AppResult;
-use crate::process::resolver::{ProcessInfo, ProcessResolver};
 
 unsafe impl TableRow for MIB_TCPROW_OWNER_PID {}
 unsafe impl TableRow for MIB_TCP6ROW_OWNER_PID {}
 
-pub fn scan_tcp_v4(resolver: &ProcessResolver) -> AppResult<Vec<PortEntry>> {
+pub fn scan_tcp_v4() -> AppResult<Vec<PortEntry>> {
     let rows = query_tcp_v4_rows()?;
 
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let process = resolver.resolve(row.dwOwningPid);
-            make_entry(tcp_v4_identity(&row), row.dwState, process)
-        })
+        .map(|row| make_entry(tcp_v4_identity(&row), row.dwState))
         .collect())
 }
 
@@ -38,15 +36,12 @@ fn query_tcp_v4_rows() -> AppResult<Vec<MIB_TCPROW_OWNER_PID>> {
     })
 }
 
-pub fn scan_tcp_v6(resolver: &ProcessResolver) -> AppResult<Vec<PortEntry>> {
+pub fn scan_tcp_v6() -> AppResult<Vec<PortEntry>> {
     let rows = query_tcp_v6_rows()?;
 
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let process = resolver.resolve(row.dwOwningPid);
-            make_entry(tcp_v6_identity(&row), row.dwState, process)
-        })
+        .map(|row| make_entry(tcp_v6_identity(&row), row.dwState))
         .collect())
 }
 
@@ -63,7 +58,7 @@ fn query_tcp_v6_rows() -> AppResult<Vec<MIB_TCP6ROW_OWNER_PID>> {
     })
 }
 
-fn make_entry(identity: EndpointIdentity, raw_state: u32, process: ProcessInfo) -> PortEntry {
+fn make_entry(identity: EndpointIdentity, raw_state: u32) -> PortEntry {
     PortEntry {
         protocol: identity.protocol,
         ip_version: identity.ip_version,
@@ -73,11 +68,11 @@ fn make_entry(identity: EndpointIdentity, raw_state: u32, process: ProcessInfo) 
         remote_port: identity.remote_port,
         state: Some(ConnectionState::from_mib_state(raw_state)),
         pid: identity.pid,
-        process_name: process.name,
-        process_path: process.path,
-        process_created_at: process.created_at,
-        process_status: process.status,
-        process_status_message: process.status_message,
+        process_name: None,
+        process_path: None,
+        process_created_at: None,
+        process_status: ProcessStatus::Unavailable,
+        process_status_message: None,
         service_manager: Default::default(),
         service_profile_ids: Vec::new(),
         attributions: Vec::new(),

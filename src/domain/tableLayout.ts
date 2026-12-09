@@ -1,5 +1,5 @@
 import type { PortColumnField, PortEntry } from "../types/port";
-import type { AppLocale } from "../i18n";
+import type { AppLocale } from "../i18n/messages";
 import { COLUMN_WIDTH_LIMITS } from "../types/settings";
 import { columnLabel } from "./portPresentation";
 import { fieldValue } from "./portQuery";

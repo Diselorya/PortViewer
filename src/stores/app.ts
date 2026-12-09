@@ -1,7 +1,8 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { validateSettings } from "../domain/settings";
 export { validateSettings } from "../domain/settings";
-import { displayEntry, type EntryDisplay } from "../domain/serviceKnowledge";
+import { createEntryDisplayResolver } from "../domain/serviceKnowledge";
+import { resolveLocale } from "../i18n/messages";
 import type {
   HostContext,
   KnowledgeConfiguration,
@@ -14,7 +15,7 @@ import { invoke, isWebRuntime } from "../services/backend";
 import { queryEntries } from "../domain/portQuery";
 import { createCsv, createJson } from "../domain/exportData";
 import { PRODUCT_VERSION } from "../domain/appMetadata";
-import { backendText } from "../i18n";
+import { backendText } from "../i18n/messages";
 import {
   groupEntries,
   type FacetField,
@@ -134,6 +135,7 @@ export const useAppStore = defineStore("app", () => {
   let activeRefresh: Promise<void> | null = null,
     autoTimer: ReturnType<typeof setTimeout> | null = null,
     lifecycleToken = 0,
+    activeRefreshLifecycle = 0,
     scanGeneration = 0,
     started = false;
 
@@ -153,37 +155,22 @@ export const useAppStore = defineStore("app", () => {
   );
   let knowledgeTimer: ReturnType<typeof setTimeout> | null = null;
   let knowledgeRun = 0;
+  let knowledgeConfigurationToken = 0;
+  let hostRefreshGeneration = 0;
+  const pendingHostContexts = new Map<string, Promise<HostContext | null>>();
   let knowledgePollAttempt = 0;
-  const displayResolver = computed(() => {
-    const profiles = serviceProfiles.value,
-      hosts = hostContexts.value;
-    const language = settings.value.language;
-    const locale =
-      language === "system"
-        ? navigator.language.toLowerCase().startsWith("zh")
-          ? "zh-CN"
-          : "en-US"
-        : language;
-    const cache = new WeakMap<PortEntry, EntryDisplay>();
-    return (entry: PortEntry) => {
-      let display = cache.get(entry);
-      if (!display) {
-        display = displayEntry(entry, profiles, hosts, locale);
-        cache.set(entry, display);
-      }
-      return display;
-    };
-  });
-  function displayFor(entry: PortEntry): EntryDisplay {
-    return displayResolver.value(entry);
-  }
-  const detailEntry = computed(() =>
-    selectedDetail.value
-      ? (entries.value.find(
-          (entry) => entryKey(entry) === selectedDetail.value?.entryKey,
-        ) ?? null)
-      : null,
+  const displayLocale = computed(() => resolveLocale(settings.value.language));
+  const displayFor = createEntryDisplayResolver(
+    () => serviceProfiles.value,
+    () => hostContexts.value,
+    () => displayLocale.value,
   );
+  const detailEntry = computed(() => {
+    const key = selectedDetail.value?.entryKey;
+    return key
+      ? (entries.value.find((entry) => entryKey(entry) === key) ?? null)
+      : null;
+  });
   function openDetail(
     kind: "service" | "local" | "remote" | "endpoint",
     entry: PortEntry,
@@ -206,13 +193,25 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function loadKnowledgeSettings(): Promise<void> {
+    const lifecycle = lifecycleToken,
+      configuration = knowledgeConfigurationToken;
     try {
-      knowledgeSettings.value = await invoke<KnowledgeConfiguration>(
+      const result = await invoke<KnowledgeConfiguration>(
         "get_knowledge_settings",
       );
+      if (
+        lifecycle !== lifecycleToken ||
+        configuration !== knowledgeConfigurationToken
+      )
+        return;
+      knowledgeSettings.value = result;
       knowledgeError.value = null;
     } catch (error) {
-      knowledgeError.value = message(error);
+      if (
+        lifecycle === lifecycleToken &&
+        configuration === knowledgeConfigurationToken
+      )
+        knowledgeError.value = message(error);
     }
   }
   async function updateKnowledgeSettings(
@@ -237,56 +236,112 @@ export const useAppStore = defineStore("app", () => {
         ui("请先在服务端配置 AI", "Configure AI on the server first"),
       );
     knowledgeRun += 1;
-    knowledgeSettings.value = await invoke<KnowledgeConfiguration>(
-      "set_knowledge_settings",
-      { settings: next },
-    );
-    await refreshKnowledge(true);
-  }
-  async function loadHostContext(
-    address?: string,
-  ): Promise<HostContext | null> {
-    const generation = scanGeneration;
+    const configuration = ++knowledgeConfigurationToken,
+      lifecycle = lifecycleToken;
+    if (knowledgeTimer) clearTimeout(knowledgeTimer);
+    knowledgeTimer = null;
+    knowledgeBusy.value = false;
     try {
-      const host = await invoke<HostContext>(
-        "get_host_context",
-        address === undefined ? undefined : { address },
+      const result = await invoke<KnowledgeConfiguration>(
+        "set_knowledge_settings",
+        { settings: next },
       );
-      if (generation !== scanGeneration) return null;
-      if (host && typeof host.address === "string") {
-        const next = new Map(hostContexts.value);
-        next.set(address ?? "", host);
-        hostContextFetchedAt.set(address ?? "", Date.now());
-        while (next.size > 512) {
-          const oldest = [...next.keys()].find((key) => key !== "");
-          if (oldest === undefined) break;
-          next.delete(oldest);
-          hostContextFetchedAt.delete(oldest);
-        }
-        hostContexts.value = next;
-        return host;
-      }
+      if (
+        configuration !== knowledgeConfigurationToken ||
+        lifecycle !== lifecycleToken
+      )
+        return;
+      knowledgeSettings.value = result;
+      await refreshKnowledge(true);
     } catch (error) {
-      if (generation === scanGeneration) knowledgeError.value = message(error);
+      if (
+        configuration === knowledgeConfigurationToken &&
+        lifecycle === lifecycleToken
+      ) {
+        // The previous configuration remains valid after a rejected update. Resume its bounded polling.
+        knowledgeSettings.value = current;
+        void refreshKnowledge();
+      }
+      throw error;
     }
-    return null;
+  }
+  function loadHostContext(address?: string): Promise<HostContext | null> {
+    const generation = scanGeneration,
+      lifecycle = lifecycleToken,
+      configuration = knowledgeConfigurationToken,
+      refreshGeneration = hostRefreshGeneration;
+    const key = JSON.stringify([
+      generation,
+      lifecycle,
+      configuration,
+      refreshGeneration,
+      address ?? "",
+    ]);
+    const pending = pendingHostContexts.get(key);
+    if (pending) return pending;
+    const current = () =>
+      generation === scanGeneration &&
+      lifecycle === lifecycleToken &&
+      configuration === knowledgeConfigurationToken &&
+      refreshGeneration === hostRefreshGeneration;
+    const request = (async () => {
+      try {
+        const host = await invoke<HostContext>(
+          "get_host_context",
+          address === undefined ? undefined : { address },
+        );
+        if (!current()) return null;
+        if (host && typeof host.address === "string") {
+          const next = new Map(hostContexts.value);
+          next.set(address ?? "", host);
+          hostContextFetchedAt.set(address ?? "", Date.now());
+          while (next.size > 512) {
+            const oldest = [...next.keys()].find(
+              (candidate) => candidate !== "",
+            );
+            if (oldest === undefined) break;
+            next.delete(oldest);
+            hostContextFetchedAt.delete(oldest);
+          }
+          hostContexts.value = next;
+          return host;
+        }
+      } catch (error) {
+        if (current()) knowledgeError.value = message(error);
+      }
+      return null;
+    })();
+    pendingHostContexts.set(key, request);
+    void request.finally(() => {
+      if (pendingHostContexts.get(key) === request)
+        pendingHostContexts.delete(key);
+    });
+    return request;
   }
   async function loadEntryProfiles(entry: PortEntry): Promise<void> {
     const ids = [...new Set(entry.service_profile_ids ?? [])].slice(0, 128);
     if (!ids.length) return;
-    const generation = scanGeneration;
+    const generation = scanGeneration,
+      lifecycle = lifecycleToken,
+      configuration = knowledgeConfigurationToken,
+      refreshGeneration = hostRefreshGeneration;
+    const current = () =>
+      generation === scanGeneration &&
+      lifecycle === lifecycleToken &&
+      configuration === knowledgeConfigurationToken &&
+      refreshGeneration === hostRefreshGeneration;
     try {
       const result = await invoke<ServiceProfilesResult>(
         "get_service_profiles",
         { profileIds: ids, refresh: false },
       );
-      if (generation !== scanGeneration) return;
+      if (!current()) return;
       const next = new Map(serviceProfiles.value);
       for (const profile of result.profiles ?? [])
         next.set(profile.id, profile);
       serviceProfiles.value = next;
     } catch (error) {
-      if (generation === scanGeneration) knowledgeError.value = message(error);
+      if (current()) knowledgeError.value = message(error);
     }
   }
   /** Deduplicate public identity requests. Endpoint refresh never waits on DNS or registries. */
@@ -297,16 +352,25 @@ export const useAppStore = defineStore("app", () => {
     if (knowledgeTimer) clearTimeout(knowledgeTimer);
     knowledgeTimer = null;
     if (!polling) knowledgePollAttempt = 0;
+    if (refresh && !polling) hostRefreshGeneration += 1;
     const run = ++knowledgeRun,
-      generation = scanGeneration;
-    const current = () => run === knowledgeRun && generation === scanGeneration;
+      generation = scanGeneration,
+      lifecycle = lifecycleToken,
+      configuration = knowledgeConfigurationToken;
+    const current = () =>
+      run === knowledgeRun &&
+      generation === scanGeneration &&
+      lifecycle === lifecycleToken &&
+      configuration === knowledgeConfigurationToken;
     knowledgeBusy.value = true;
     try {
-      const ids = [
-        ...new Set(
-          entries.value.flatMap((entry) => entry.service_profile_ids ?? []),
-        ),
-      ].slice(0, 4096);
+      const retainedProfileIds = new Set<string>();
+      profileIds: for (const entry of entries.value)
+        for (const id of entry.service_profile_ids ?? []) {
+          retainedProfileIds.add(id);
+          if (retainedProfileIds.size === 4096) break profileIds;
+        }
+      const ids = [...retainedProfileIds];
       let pending = 0;
       const retainedIds = new Set(ids);
       const profiles = new Map(
@@ -345,15 +409,13 @@ export const useAppStore = defineStore("app", () => {
       if (retainedHosts.size !== hostContexts.value.size)
         hostContexts.value = retainedHosts;
       // A bounded set is resolved automatically; opening any endpoint resolves it on demand.
-      const addresses = [
-        ...new Set(
-          entries.value.flatMap((entry) =>
-            [entry.local_address, entry.remote_address].filter(
-              (value): value is string => Boolean(value),
-            ),
-          ),
-        ),
-      ].slice(0, 128);
+      const retainedAddresses = new Set<string>();
+      endpointAddresses: for (const entry of entries.value)
+        for (const address of [entry.local_address, entry.remote_address]) {
+          if (address) retainedAddresses.add(address);
+          if (retainedAddresses.size === 128) break endpointAddresses;
+        }
+      const addresses = [...retainedAddresses];
       let cursor = 0;
       await Promise.all(
         Array.from({ length: Math.min(4, addresses.length) }, async () => {
@@ -568,14 +630,30 @@ export const useAppStore = defineStore("app", () => {
     );
   }
   async function refresh(): Promise<void> {
-    if (activeRefresh) return activeRefresh;
+    const lifecycle = lifecycleToken;
+    if (activeRefresh) {
+      if (activeRefreshLifecycle === lifecycle) return activeRefresh;
+      await activeRefresh;
+      if (lifecycle !== lifecycleToken) return;
+      return refresh();
+    }
+    activeRefreshLifecycle = lifecycle;
+    // A new authoritative snapshot invalidates metadata polling for the previous one.
+    knowledgeRun += 1;
+    if (knowledgeTimer) clearTimeout(knowledgeTimer);
+    knowledgeTimer = null;
+    knowledgeBusy.value = false;
+    pendingHostContexts.clear();
     const generation = ++scanGeneration;
+    const current = () =>
+      generation === scanGeneration && lifecycle === lifecycleToken;
     activeRefresh = (async () => {
       isScanning.value = true;
       scanErrorRaw.value = null;
       scanError.value = null;
       try {
         const r = await invoke<ScanResult>("scan_all_ports");
+        if (!current()) return;
         entries.value = r.entries ?? [];
         totalCount.value = r.total_count ?? entries.value.length;
         scannedAt.value = r.timestamp;
@@ -623,7 +701,7 @@ export const useAppStore = defineStore("app", () => {
             const enriched = await invoke<AttributionResult>("enrich_ports", {
               entries: r.entries ?? [],
             });
-            if (generation !== scanGeneration) return;
+            if (!current()) return;
             if (enriched?.entries) entries.value = enriched.entries;
             void refreshKnowledge();
             attributionReports.value = enriched?.reports ?? [];
@@ -643,7 +721,7 @@ export const useAppStore = defineStore("app", () => {
               void loadPrivilegeStatus();
             }
           } catch (error) {
-            if (generation !== scanGeneration) return;
+            if (!current()) return;
             attributionReports.value = [
               {
                 resolver: ui("服务归属", "Service attribution"),
@@ -655,6 +733,7 @@ export const useAppStore = defineStore("app", () => {
             ];
           }
       } catch (e) {
+        if (!current()) return;
         scanErrorRaw.value = e;
         scanError.value = localizedError(e);
         stale.value = entries.value.length > 0;
@@ -757,13 +836,15 @@ export const useAppStore = defineStore("app", () => {
     settings.value = validateSettings(next);
   }
   async function loadPrivilegeStatus() {
+    const lifecycle = lifecycleToken;
     try {
-      privilegeStatus.value = await invoke<PrivilegeStatus>(
-        "get_privilege_status",
-      );
+      const status = await invoke<PrivilegeStatus>("get_privilege_status");
+      if (lifecycle !== lifecycleToken) return;
+      privilegeStatus.value = status;
       privilegeStatusError.value = null;
     } catch (error) {
-      privilegeStatusError.value = localizedError(error);
+      if (lifecycle === lifecycleToken)
+        privilegeStatusError.value = localizedError(error);
     }
   }
   async function restartElevated(): Promise<ElevationResult> {
@@ -810,6 +891,7 @@ export const useAppStore = defineStore("app", () => {
     void loadKnowledgeSettings();
     void loadHostContext();
     await loadPrivilegeStatus();
+    if (!started || token !== lifecycleToken) return;
     if (
       (settings.value.scanOnStartup || privilegeStatus.value?.is_elevated) &&
       !hasScanned.value
@@ -825,6 +907,7 @@ export const useAppStore = defineStore("app", () => {
     autoTimer = null;
     document.removeEventListener("visibilitychange", onVisibilityChange);
     knowledgeRun += 1;
+    pendingHostContexts.clear();
     if (knowledgeTimer) clearTimeout(knowledgeTimer);
     knowledgeTimer = null;
     knowledgeBusy.value = false;
@@ -902,7 +985,8 @@ export const useAppStore = defineStore("app", () => {
     knowledgeError,
     knowledgeBusy,
     aiConfigured,
-    displayFor,
+    // Rendering reads a stable pure helper without Pinia action bookkeeping.
+    displayFor: computed(() => displayFor),
     selectedDetail,
     detailEntry,
     openDetail,

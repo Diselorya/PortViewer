@@ -55,29 +55,17 @@ fn scan_all_scopes(resolver: &ProcessResolver) -> AppResult<ScanResult> {
     resolver.begin_scan();
 
     let results = [
-        (Protocol::Tcp, IpVersion::V4, scan_tcp_v4(resolver)),
-        (Protocol::Tcp, IpVersion::V6, scan_tcp_v6(resolver)),
-        (Protocol::Udp, IpVersion::V4, scan_udp_v4(resolver)),
-        (Protocol::Udp, IpVersion::V6, scan_udp_v6(resolver)),
+        (Protocol::Tcp, IpVersion::V4, scan_tcp_v4()),
+        (Protocol::Tcp, IpVersion::V6, scan_tcp_v6()),
+        (Protocol::Udp, IpVersion::V4, scan_udp_v4()),
+        (Protocol::Udp, IpVersion::V6, scan_udp_v6()),
     ];
 
     let mut result = assemble_result(results, started.elapsed().as_millis() as u64, utc_now())?;
     // Resolve each surviving PID once at the end of the four table reads. This
     // keeps one coherent process identity per result even if a PID is reused
     // while the protocol scopes are being collected.
-    let identities: HashMap<u32, ProcessInfo> = result
-        .entries
-        .iter()
-        .map(|entry| entry.pid)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .map(|pid| (pid, resolver.resolve_fresh(pid)))
-        .collect();
-    for entry in &mut result.entries {
-        if let Some(process) = identities.get(&entry.pid) {
-            apply_process_info(entry, process);
-        }
-    }
+    resolve_processes(&mut result.entries, |pid| resolver.resolve_fresh(pid));
     crate::knowledge::observe_scan(
         result
             .entries
@@ -89,6 +77,25 @@ fn scan_all_scopes(resolver: &ProcessResolver) -> AppResult<ScanResult> {
     result.scan_duration_ms = started.elapsed().as_millis() as u64;
     Ok(result)
 }
+
+fn resolve_processes(entries: &mut [PortEntry], mut resolve: impl FnMut(u32) -> ProcessInfo) {
+    let identities: HashMap<u32, ProcessInfo> = entries
+        .iter()
+        .map(|entry| entry.pid)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|pid| (pid, resolve(pid)))
+        .collect();
+    for entry in entries {
+        if let Some(process) = identities.get(&entry.pid) {
+            apply_process_info(entry, process);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "scan_ports_optimization_tests.rs"]
+mod optimization_tests;
 
 pub(crate) fn scan_for_web(
     resolver: &ProcessResolver,

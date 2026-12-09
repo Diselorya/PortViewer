@@ -5,7 +5,7 @@ mod nginx;
 mod runtime;
 mod system;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::thread;
 
 use crate::service_manager::ServiceManager;
@@ -37,53 +37,77 @@ impl AttributionResolver {
 
     pub fn enrich(&self, entries: &mut [PortEntry]) -> Vec<AttributionResolverReport> {
         let data = AttributionData::collect(entries);
-        let mut reports = data.reports.clone();
-        for entry in entries {
-            let mut attributions = Vec::new();
-            let system_identity_matches = entry.pid <= 4
-                || data
-                    .system
-                    .as_ref()
-                    .and_then(|system| system.process(entry.pid))
-                    .is_some_and(|process| {
-                        match (&process.created_at, &entry.process_created_at) {
-                            (Some(current), Some(scanned)) => current == scanned,
-                            _ => false,
-                        }
-                    });
-            if let Some(docker) = &data.docker {
-                attributions.extend(docker.matches(entry));
-            }
-            if let Some(iis) = &data.iis {
-                attributions.extend(
-                    iis.matches(
-                        entry,
-                        system_identity_matches
-                            .then_some(data.system.as_ref())
-                            .flatten(),
-                    ),
-                );
-            }
-            if system_identity_matches {
-                if let Some(nginx) = &data.nginx {
-                    attributions.extend(nginx.matches(entry));
-                }
-            }
-            if system_identity_matches {
-                if let Some(system) = &data.system {
-                    attributions.extend(system.service_attributions(entry.pid));
-                    attributions.extend(runtime::classify(entry.pid, system));
-                }
-            }
-            deduplicate_and_sort(&mut attributions);
-            update_match_counts(&mut reports, &attributions);
-            entry.service_manager =
-                ServiceManager::from_kinds(attributions.iter().map(|item| item.kind.as_str()));
-            entry.attributions = attributions;
-        }
-        reports
+        enrich_with_data(entries, &data, |pid, system| {
+            let mut items = system.service_attributions(pid);
+            items.extend(runtime::classify(pid, system));
+            items
+        })
     }
 }
+
+fn enrich_with_data(
+    entries: &mut [PortEntry],
+    data: &AttributionData,
+    mut process_attributions: impl FnMut(u32, &SystemSnapshot) -> Vec<ServiceAttribution>,
+) -> Vec<AttributionResolverReport> {
+    let mut reports = data.reports.clone();
+    // Process facts are snapshot-local. Endpoint-specific resolvers still
+    // run for every row, and the lifetime check always precedes cache use.
+    let mut process_cache = HashMap::new();
+    for entry in entries {
+        let mut attributions = Vec::new();
+        let system_identity_matches = entry.pid <= 4
+            || data
+                .system
+                .as_ref()
+                .and_then(|system| system.process(entry.pid))
+                .is_some_and(
+                    |process| match (&process.created_at, &entry.process_created_at) {
+                        (Some(current), Some(scanned)) => current == scanned,
+                        _ => false,
+                    },
+                );
+        if let Some(docker) = &data.docker {
+            attributions.extend(docker.matches(entry));
+        }
+        if let Some(iis) = &data.iis {
+            attributions.extend(
+                iis.matches(
+                    entry,
+                    system_identity_matches
+                        .then_some(data.system.as_ref())
+                        .flatten(),
+                ),
+            );
+        }
+        if system_identity_matches {
+            if let Some(nginx) = &data.nginx {
+                attributions.extend(nginx.matches(entry));
+            }
+        }
+        if system_identity_matches {
+            if let Some(system) = &data.system {
+                attributions.extend(
+                    process_cache
+                        .entry(entry.pid)
+                        .or_insert_with(|| process_attributions(entry.pid, system))
+                        .iter()
+                        .cloned(),
+                );
+            }
+        }
+        deduplicate_and_sort(&mut attributions);
+        update_match_counts(&mut reports, &attributions);
+        entry.service_manager =
+            ServiceManager::from_kinds(attributions.iter().map(|item| item.kind.as_str()));
+        entry.attributions = attributions;
+    }
+    reports
+}
+
+#[cfg(test)]
+#[path = "optimization_tests.rs"]
+mod optimization_tests;
 
 impl Default for AttributionResolver {
     fn default() -> Self {

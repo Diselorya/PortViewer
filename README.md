@@ -92,7 +92,7 @@ $env:PORTVIEWER_API_TOKEN = '<at least 32 bytes of random token>'
 cargo run --release --manifest-path web-service/Cargo.toml -- serve --api-only --listen 0.0.0.0:17890
 ```
 
-Quality gates: `npm test`, `npm run typecheck`, `npm run build`, plus `cargo fmt --check` / `cargo test` / `cargo clippy -D warnings` in `src-tauri` and `web-service` — the same set CI enforces on every push. Never build releases with a bare `cargo build --release`; production builds must enable the Tauri `custom-protocol` feature (the build scripts fail closed otherwise).
+Quality gates: `npm test`, `npm run typecheck`, `npm run build`, plus Rust formatting, locked tests and Clippy in `src-tauri` and `web-service`. Windows and Linux CI also exercise API/CLI/MCP and the browser. Never build desktop releases with a bare `cargo build --release`; production builds must enable the Tauri `custom-protocol` feature (the build scripts fail closed otherwise).
 
 ## Safety by design
 

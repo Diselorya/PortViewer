@@ -205,10 +205,33 @@ async fn free(
     validate_free_request(&request)
         .map_err(|message| ApiProblem::bad_request("invalid_port_range", &message))?;
     let snapshot = run_snapshot(&state, false).await?;
-    find_free_port(&snapshot, &request)
-        .map(Json)
-        .map_err(|message| ApiProblem::new(StatusCode::CONFLICT, "no_free_port", &message))
+    run_blocking_task("free_port_task_failed", "空闲端口探测", move || {
+        find_free_port(&snapshot, &request)
+    })
+    .await?
+    .map(Json)
+    .map_err(|message| ApiProblem::new(StatusCode::CONFLICT, "no_free_port", &message))
 }
+
+async fn run_blocking_task<T: Send + 'static>(
+    code: &'static str,
+    label: &'static str,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiProblem> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| {
+            ApiProblem::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code,
+                &format!("{label}线程异常结束：{error}"),
+            )
+        })
+}
+
+#[cfg(test)]
+#[path = "api_optimization_tests.rs"]
+mod optimization_tests;
 
 async fn run_snapshot(state: &AppState, detailed: bool) -> Result<Snapshot, ApiProblem> {
     let value = run_platform_scan(state, detailed).await?;
@@ -657,7 +680,12 @@ async fn update_knowledge_settings(
     let Json(settings) = request.map_err(|_| {
         ApiProblem::bad_request("invalid_knowledge_settings", "知识补充设置格式无效")
     })?;
-    crate::knowledge::set_settings(settings, true)
-        .map(Json)
-        .map_err(|message| ApiProblem::bad_request("invalid_knowledge_settings", &message))
+    run_blocking_task(
+        "knowledge_settings_task_failed",
+        "知识设置保存",
+        move || crate::knowledge::set_settings(settings, true),
+    )
+    .await?
+    .map(Json)
+    .map_err(|message| ApiProblem::bad_request("invalid_knowledge_settings", &message))
 }

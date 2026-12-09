@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   assertSuccessfulCi,
@@ -84,11 +85,15 @@ export class GitHubClient {
         [408, 429, 500, 502, 503, 504].includes(response.status) &&
         attempt + 1 < attempts
       ) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         await this.sleepImpl(500 * 2 ** attempt);
         continue;
       }
-      if (allow404 && response.status === 404) return null;
+      if (allow404 && response.status === 404) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
+      if (!response.ok) await response.body?.cancel().catch(() => {});
       assert(
         response.ok,
         `GitHub API ${method} 请求失败：HTTP ${response.status}`,
@@ -105,7 +110,7 @@ export class GitHubClient {
       }
     }
   }
-  async upload(releaseId, name, bytes) {
+  async upload(releaseId, name, bytes, contentLength) {
     const response = await this.fetchImpl(
       `https://uploads.github.com/repos/${this.repository}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`,
       {
@@ -114,13 +119,18 @@ export class GitHubClient {
           Authorization: `Bearer ${this.token}`,
           "Content-Type": "application/octet-stream",
           Accept: "application/vnd.github+json",
+          ...(contentLength === undefined
+            ? {}
+            : { "Content-Length": String(contentLength) }),
         },
         body: bytes,
+        ...(contentLength === undefined ? {} : { duplex: "half" }),
         signal: AbortSignal.timeout(15 * 60_000),
       },
     ).catch(() => {
       throw new Error(`上传中断，可原命令恢复：${name}`);
     });
+    if (!response.ok) await response.body?.cancel().catch(() => {});
     assert(response.ok, `上传资产失败：${name}，HTTP ${response.status}`);
     return response.json();
   }
@@ -243,11 +253,15 @@ export async function publishVerifiedRelease(
           method: "DELETE",
         });
       try {
-        const uploaded = await client.upload(
-          release.id,
-          name,
-          await readFile(path.join(directory, name)),
-        );
+        const file = path.join(directory, name);
+        const size = (await stat(file)).size;
+        const stream = createReadStream(file);
+        let uploaded;
+        try {
+          uploaded = await client.upload(release.id, name, stream, size);
+        } finally {
+          stream.destroy();
+        }
         assert(
           uploaded.digest === "sha256:" + verified.hashes[name],
           `上传后 digest 不符：${name}`,

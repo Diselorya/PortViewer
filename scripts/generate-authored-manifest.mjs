@@ -24,6 +24,7 @@ const textExtensions = new Set([
   ".html",
   ".json",
   ".jsonl",
+  ".lock",
   ".md",
   ".mjs",
   ".nsi",

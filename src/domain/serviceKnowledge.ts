@@ -1,6 +1,6 @@
 import type { HostContext, ServiceProfile } from "../types/knowledge";
 import type { PortEntry, ServiceAttribution } from "../types/port";
-import type { AppLocale } from "../i18n";
+import type { AppLocale } from "../i18n/messages";
 
 export interface EntryDisplay {
   serviceName: string;
@@ -152,4 +152,127 @@ export function displayField(
     case "remote_host":
       return display.remoteHost;
   }
+}
+
+/** Preserve computed display objects when unrelated settings or other identities change. */
+export function createEntryDisplayResolver(
+  getProfiles: () => ReadonlyMap<string, ServiceProfile>,
+  getHosts: () => ReadonlyMap<string, HostContext>,
+  getLocale: () => AppLocale,
+): EntryDisplayResolver {
+  interface ProfileIdentity {
+    profile: ServiceProfile | undefined;
+    originalName: string | undefined;
+    chineseName: string | null | undefined;
+    summary: string | null | undefined;
+    softwareSummary: string | null | undefined;
+    identityMatch: ServiceProfile["identity_match"] | undefined;
+    componentRole: ServiceProfile["component_role"] | undefined;
+    hasCatalogSource: boolean;
+  }
+  function profileIdentity(
+    profile: ServiceProfile | undefined,
+  ): ProfileIdentity {
+    return {
+      profile,
+      originalName: profile?.original_name,
+      chineseName: profile?.display_name_zh,
+      summary: profile?.summary,
+      softwareSummary: profile?.software_summary,
+      identityMatch: profile?.identity_match,
+      componentRole: profile?.component_role,
+      hasCatalogSource:
+        profile?.sources.some((source) => source.kind === "catalog") ?? false,
+    };
+  }
+  function sameProfile(
+    identity: ProfileIdentity | undefined,
+    profile: ServiceProfile | undefined,
+  ): boolean {
+    return Boolean(
+      identity &&
+      identity.profile === profile &&
+      identity.originalName === profile?.original_name &&
+      identity.chineseName === profile?.display_name_zh &&
+      identity.summary === profile?.summary &&
+      identity.softwareSummary === profile?.software_summary &&
+      identity.identityMatch === profile?.identity_match &&
+      identity.componentRole === profile?.component_role &&
+      identity.hasCatalogSource ===
+        (profile?.sources.some((source) => source.kind === "catalog") ?? false),
+    );
+  }
+  interface CachedDisplay {
+    locale: AppLocale;
+    local: HostContext | undefined;
+    remote: HostContext | null | undefined;
+    localName: string;
+    remoteName: string;
+    processName: string | null;
+    state: PortEntry["state"];
+    remotePort: number | null;
+    evidence: ServiceAttribution | undefined;
+    evidenceName: string | undefined;
+    evidenceKind: ServiceAttribution["kind"] | undefined;
+    evidenceDescription: string | null | undefined;
+    profileIds: string[];
+    profiles: ProfileIdentity[];
+    display: EntryDisplay;
+  }
+  const cache = new WeakMap<PortEntry, CachedDisplay>();
+  return (entry) => {
+    const profiles = getProfiles(),
+      hosts = getHosts(),
+      locale = getLocale();
+    const local = hosts.get("") ?? hosts.get(entry.local_address),
+      remote = entry.remote_address ? hosts.get(entry.remote_address) : null;
+    const localName = local?.hostname || local?.machine_name || "",
+      remoteName = remote?.hostname || remote?.machine_name || "";
+    const evidence =
+      entry.attributions?.find((item) => item.kind !== "SystemProcess") ??
+      entry.attributions?.[0];
+    const ids = entry.service_profile_ids ?? [];
+    const cached = cache.get(entry);
+    if (
+      cached &&
+      cached.locale === locale &&
+      cached.local === local &&
+      cached.remote === remote &&
+      cached.localName === localName &&
+      cached.remoteName === remoteName &&
+      cached.processName === entry.process_name &&
+      cached.state === entry.state &&
+      cached.remotePort === entry.remote_port &&
+      cached.evidence === evidence &&
+      cached.evidenceName === evidence?.name &&
+      cached.evidenceKind === evidence?.kind &&
+      cached.evidenceDescription === evidence?.description &&
+      cached.profileIds.length === ids.length &&
+      ids.every(
+        (id, index) =>
+          cached.profileIds[index] === id &&
+          sameProfile(cached.profiles[index], profiles.get(id)),
+      )
+    )
+      return cached.display;
+    const display = displayEntry(entry, profiles, hosts, locale);
+    cache.set(entry, {
+      locale,
+      local,
+      remote,
+      localName,
+      remoteName,
+      processName: entry.process_name,
+      state: entry.state,
+      remotePort: entry.remote_port,
+      evidence,
+      evidenceName: evidence?.name,
+      evidenceKind: evidence?.kind,
+      evidenceDescription: evidence?.description,
+      profileIds: [...ids],
+      profiles: ids.map((id) => profileIdentity(profiles.get(id))),
+      display,
+    });
+    return display;
+  };
 }

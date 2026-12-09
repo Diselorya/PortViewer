@@ -173,6 +173,7 @@ export function createFacetMatcher(
   filters: FacetFilters,
   displayFor?: EntryDisplayResolver,
   options: FacetConditionOptions = {},
+  valuesFor: typeof facetValues = facetValues,
 ): (entry: PortEntry) => boolean {
   const conditions = FACET_FIELDS.filter((field) => filters[field]?.length).map(
     (field) => ({
@@ -186,7 +187,7 @@ export function createFacetMatcher(
     entry: PortEntry,
     condition: (typeof conditions)[number],
   ) => {
-    const actual = facetValues(entry, condition.field, displayFor);
+    const actual = valuesFor(entry, condition.field, displayFor);
     return condition.all
       ? [...condition.selected].every((value) => actual.includes(value))
       : actual.some((value) => condition.selected.has(value));
@@ -237,8 +238,10 @@ export function groupEntries(
     }
     group.entries.push(entry);
   }
+  const labels = new Map(
+    [...groups.values()].map((group) => [group, group.values.join(" + ")]),
+  );
   return [...groups.values()].sort(
-    (a, b) =>
-      order * compareFacetValues(a.values.join(" + "), b.values.join(" + ")),
+    (a, b) => order * compareFacetValues(labels.get(a)!, labels.get(b)!),
   );
 }

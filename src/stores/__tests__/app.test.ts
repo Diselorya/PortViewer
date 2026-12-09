@@ -658,12 +658,29 @@ describe("app store", () => {
     const store = useAppStore();
 
     const starting = store.start();
+    await vi.waitFor(() => expect(scanCallCount()).toBe(1));
     store.stop();
     release(scan());
     await starting;
     await vi.advanceTimersByTimeAsync(5000);
 
     expect(scanCallCount()).toBe(1);
+  });
+
+  it("should not start a scan after stop while startup privilege lookup is pending", async () => {
+    let release: (value: typeof standardPrivilege) => void = () => {};
+    invokeMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const store = useAppStore();
+    const starting = store.start();
+    store.stop();
+    release(standardPrivilege);
+    await starting;
+    expect(scanCallCount()).toBe(0);
+    expect(store.isScanning).toBe(false);
   });
 
   it("does not restart auto refresh when stopped during a visibility refresh", async () => {

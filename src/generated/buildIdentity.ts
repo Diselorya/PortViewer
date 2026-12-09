@@ -2,7 +2,7 @@
 export const FRONTEND_BUILD_IDENTITY = {
   "schemaVersion": 1,
   "productId": "com.portviewer.desktop",
-  "productVersion": "1.4.0",
+  "productVersion": "1.5.0",
   "frontendContractVersion": 1,
-  "sourceHash": "69069bc8596556e0c52c4775b78dfb838912e7f7b6e9fb714230cce2dc9d0844"
+  "sourceHash": "f0b672d99f3a08002f94f869060f74181e7011882c906cdf1d9a43917e48bec9"
 } as const;

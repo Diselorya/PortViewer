@@ -7,7 +7,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -69,7 +69,7 @@ async function closeUdp(socket) {
 async function fetchJson(url, options = {}) {
   const response = await fetch(url, {
     ...options,
-    signal: AbortSignal.timeout(30_000),
+    signal: options.signal ?? AbortSignal.timeout(30_000),
   });
   const text = await response.text();
   let body;
@@ -83,16 +83,27 @@ async function fetchJson(url, options = {}) {
   return { response, body };
 }
 
-async function waitForHealth(base) {
+export async function waitForHealth(base, child, { timeoutMs = 30_000 } = {}) {
   let lastError;
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    assert(
+      !child || (child.exitCode === null && child.signalCode === null),
+      "API process exited before health",
+    );
     try {
-      const { response, body } = await fetchJson(`${base}/api/health`);
+      const { response, body } = await fetchJson(`${base}/api/health`, {
+        signal: AbortSignal.timeout(
+          Math.max(1, Math.min(1000, deadline - Date.now())),
+        ),
+      });
       if (response.ok && body?.status === "ok") return body;
     } catch (error) {
       lastError = error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, Math.min(100, deadline - Date.now()))),
+    );
   }
   throw new Error(`API did not become healthy: ${lastError ?? "timeout"}`);
 }
@@ -147,7 +158,7 @@ async function verifyGuiBinaryVersion(expectedVersion) {
   children.add(child);
   child.stderr.resume();
   try {
-    await waitForHealth(base);
+    await waitForHealth(base, child);
     const identity = await fetchJson(base + "/api/v1/build-identity");
     assert(
       identity.response.ok && identity.body?.productVersion === expectedVersion,
@@ -451,7 +462,7 @@ async function main() {
   });
 
   try {
-    const health = await waitForHealth(base);
+    const health = await waitForHealth(base, service);
     assert(health.apiVersion === 1, "health must advertise API v1");
     assert(
       health.tokenDetailsConfigured === true,
@@ -808,15 +819,19 @@ async function main() {
   }
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+) {
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => {
+      for (const child of children) child.kill();
+      process.exit(1);
+    });
+  }
+  main().catch((error) => {
     for (const child of children) child.kill();
+    console.error(error.stack ?? error);
     process.exit(1);
   });
 }
-
-main().catch((error) => {
-  for (const child of children) child.kill();
-  console.error(error.stack ?? error);
-  process.exit(1);
-});

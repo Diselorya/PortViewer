@@ -10,7 +10,8 @@ use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_
 use super::command::{run_limited, utf8};
 use super::system::{fact, truncate};
 use crate::network::types::{
-    AttributionConfidence, AttributionKind, PortEntry, Protocol, ServiceAttribution,
+    AttributionConfidence, AttributionKind, ConnectionState, PortEntry, Protocol,
+    ServiceAttribution,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -213,6 +214,15 @@ impl DockerSnapshot {
     }
 
     pub fn matches(&self, entry: &PortEntry) -> Vec<ServiceAttribution> {
+        if entry.protocol == Protocol::Tcp && entry.state != Some(ConnectionState::Listen) {
+            return Vec::new();
+        }
+        // A published mapping describes NAT configuration. It cannot make an
+        // unrelated known host process the owner of the container's service.
+        if !published_owner_matches(entry) {
+            return Vec::new();
+        }
+        let owner_unverified = entry.pid == 4 || published_owner_name(entry).is_none();
         self.mappings
             .iter()
             .filter(|mapping| {
@@ -277,11 +287,21 @@ impl DockerSnapshot {
                 if let Some(url) = &mapping.source_url {
                     facts.push(fact("OCI source", crate::knowledge::clean(url, 2048)));
                 }
+                if owner_unverified {
+                    facts.push(fact(
+                        "归属依据",
+                        "本地 Docker published port 候选；进程 owner 不可验证",
+                    ));
+                }
                 ServiceAttribution {
                     kind: AttributionKind::DockerContainer,
                     name,
                     description: mapping.description.clone(),
-                    confidence: AttributionConfidence::Exact,
+                    confidence: if owner_unverified {
+                        AttributionConfidence::Medium
+                    } else {
+                        AttributionConfidence::Exact
+                    },
                     source: "本地 Docker Engine published port".to_string(),
                     facts,
                 }
@@ -289,6 +309,48 @@ impl DockerSnapshot {
             .collect()
     }
 }
+
+fn published_owner_matches(entry: &PortEntry) -> bool {
+    // Preserve kernel WinNAT and unavailable process identities. They still
+    // carry useful engine metadata even though the owning executable is hidden.
+    if entry.pid == 4 {
+        return true;
+    }
+    let Some(owner) = published_owner_name(entry) else {
+        return true;
+    };
+    let name = owner.rsplit(['\\', '/']).next().unwrap_or(owner);
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "com.docker.backend.exe"
+            | "com.docker.backend"
+            | "docker-proxy.exe"
+            | "docker-proxy"
+            | "dockerd.exe"
+            | "dockerd"
+            | "vpnkit.exe"
+            | "vpnkit"
+            | "com.docker.vpnkit.exe"
+            | "com.docker.vpnkit"
+    )
+}
+
+fn published_owner_name(entry: &PortEntry) -> Option<&str> {
+    entry
+        .process_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            entry
+                .process_name
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
+#[cfg(test)]
+#[path = "docker_optimization_tests.rs"]
+mod optimization_tests;
 
 fn docker_cli_path() -> Result<PathBuf, String> {
     let program_files = program_files_directory()?;
@@ -377,7 +439,7 @@ mod tests {
             local_port: port,
             remote_address: None,
             remote_port: None,
-            state: None,
+            state: (protocol == Protocol::Tcp).then_some(ConnectionState::Listen),
             pid: 1,
             process_name: Some("com.docker.backend.exe".to_string()),
             process_path: None,

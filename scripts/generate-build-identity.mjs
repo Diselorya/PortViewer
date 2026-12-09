@@ -8,6 +8,14 @@ const generatedModule = "src/generated/buildIdentity.ts";
 const publicManifest = "public/portviewer-build-identity.json";
 const distManifest = "portviewer-build-identity.json";
 
+async function writeIfChanged(path, contents) {
+  const existing = await readFile(path, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing !== contents) await writeFile(path, contents, "utf8");
+}
+
 async function collectFiles(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
   const nested = await Promise.all(
@@ -85,7 +93,7 @@ async function generateSourceIdentity() {
   ]) {
     const absolutePath = resolve(root, path);
     await mkdir(dirname(absolutePath), { recursive: true });
-    await writeFile(absolutePath, contents, "utf8");
+    await writeIfChanged(absolutePath, contents);
   }
   process.stdout.write(`PortViewer frontend source identity: ${sourceHash}\n`);
 }
@@ -98,11 +106,7 @@ async function finalizeDistIdentity() {
     (path) => normalizedRelativePath(path, distRoot) !== distManifest,
   );
   identity.distHash = await calculateFilesHash(distFiles, distRoot);
-  await writeFile(
-    manifestPath,
-    `${JSON.stringify(identity, null, 2)}\n`,
-    "utf8",
-  );
+  await writeIfChanged(manifestPath, `${JSON.stringify(identity, null, 2)}\n`);
   process.stdout.write(
     `PortViewer frontend dist identity: ${identity.distHash}\n`,
   );

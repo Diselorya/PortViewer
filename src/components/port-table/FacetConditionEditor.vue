@@ -41,14 +41,12 @@ const selectedValues = computed(() => new Set(selected.value));
 const activeFields = computed(() =>
   FACET_FIELDS.filter((value) => props.modelValue[value]?.length),
 );
+const baseOptions = computed(() =>
+  facetOptions(props.entries, field.value, selected.value, props.displayFor),
+);
 const options = computed(() => {
   const needle = search.value.trim().toLocaleLowerCase();
-  return facetOptions(
-    props.entries,
-    field.value,
-    selected.value,
-    props.displayFor,
-  ).filter(
+  return baseOptions.value.filter(
     (option) =>
       !needle ||
       `${facetValueLabel(field.value, option.value, locale.value)} ${option.value}`

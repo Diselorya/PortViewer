@@ -12,6 +12,7 @@ const binary = path.join(
 
 export default defineConfig({
   testDir: "./e2e",
+  globalSetup: "./e2e/global-setup.ts",
   // The scanner intentionally allows only one scan per host at a time.
   workers: 1,
   timeout: 60_000,

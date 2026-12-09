@@ -122,9 +122,9 @@ npm run build:installer:offline
 
 安装器依赖策略、Microsoft 官方下载地址与故障排除见 [Windows 安装与依赖](docs/installation.md)。
 
-CI 在 `windows-latest` 上执行同一组前端与 Rust 检查。
+CI 在 `windows-latest` 和 `ubuntu-latest` 上执行前端及各自平台的 Rust、API/CLI/MCP 和浏览器检查；Rust 构建使用已提交的锁文件。
 
-不要使用裸 `cargo build --release` 生成发布程序。生产构建必须启用 Tauri
+不要使用裸 `cargo build --release` 生成桌面发布程序。桌面生产构建必须启用 Tauri
 `custom-protocol`，否则应用会连接开发地址。构建脚本会拒绝这种危险产物。
 
 ### 前后端构建绑定
@@ -178,7 +178,7 @@ PortViewer/
 - 自动刷新展示实时快照，不保存历史或变化趋势；
 - 局域网“空闲端口”是检查时的 bind 建议，不是租约；Agent 必须立即绑定，竞争失败时重新请求；
 - Token 通过直连 HTTP 发送时不具备传输机密性；敏感环境必须使用隔离管理网或 HTTPS 反向代理；
-- 数据量达到设置上限时会截断显示并在状态栏及导出元数据中标记；
+- 列表一次加载全部扫描结果，使用虚拟滚动，不分页；后端扫描范围不完整时仍会提示，并在导出元数据中保留缺失标记；
 - 生产发布仍需在 Windows 10/11、普通用户/管理员权限以及 WebView2 缺失场景完成实机验收。
 
 ## 延伸阅读

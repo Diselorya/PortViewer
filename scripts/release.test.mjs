@@ -411,14 +411,28 @@ test("should refuse an uncommitted workspace before creating a public ref", asyn
 });
 
 function rangeResponse(bytes, start, end, total, { interrupted = false } = {}) {
-  return {
-    status: 206,
-    headers: new Headers({ "content-range": `bytes ${start}-${end}/${total}` }),
-    body: (async function* () {
-      yield bytes;
-      if (interrupted) throw new Error("connection interrupted");
-    })(),
-  };
+  let sent = false;
+  return new Response(
+    new ReadableStream(
+      {
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(bytes);
+          } else if (interrupted)
+            controller.error(new Error("connection interrupted"));
+          else controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+    {
+      status: 206,
+      headers: new Headers({
+        "content-range": `bytes ${start}-${end}/${total}`,
+      }),
+    },
+  );
 }
 
 test("should resume an interrupted byte range without reusing a stale tail after a failed fetch", async (t) => {
@@ -678,9 +692,11 @@ function githubFixture(
     tagSha = SHA,
     published = false,
     assetMismatch = false,
+    uploadFailures = 0,
   } = {},
 ) {
   const calls = [];
+  const uploads = [];
   let release = published
     ? {
         id: 9,
@@ -723,8 +739,21 @@ function githubFixture(
         return response(release, 201);
       }
       if (route === "releases/9/assets" && method === "POST") {
-        const name = parsed.searchParams.get("name"),
-          bytes = Buffer.from(options.body);
+        const name = parsed.searchParams.get("name");
+        const upload = {
+          name,
+          body: options.body,
+          headers: options.headers,
+          duplex: options.duplex,
+        };
+        uploads.push(upload);
+        if (uploadFailures-- > 0)
+          throw new Error("simulated interrupted upload");
+        const chunks = [];
+        for await (const chunk of options.body) chunks.push(Buffer.from(chunk));
+        const bytes = Buffer.concat(chunks);
+        upload.digest = digest(bytes);
+        upload.size = bytes.length;
         const asset = {
           id: 100 + release.assets.length,
           name,
@@ -742,8 +771,50 @@ function githubFixture(
       throw new Error(`Unexpected HTTP ${method} ${route}`);
     },
   });
-  return { client, calls, release: () => release };
+  return { client, calls, uploads, release: () => release };
 }
+
+test("should stream complete verified files with exact lengths and close each upload", async (t) => {
+  const fixture = await assetDirectory(t),
+    remote = githubFixture(fixture);
+  await publishVerifiedRelease(remote.client, {
+    directory: fixture.directory,
+    version: "1.2.0",
+    tag: "v1.2.0",
+    sha: SHA,
+    installerInspector: inspectInstallers,
+    runtimeInspector: async () => ({}),
+  });
+  assert.equal(remote.uploads.length, 6);
+  for (const upload of remote.uploads) {
+    assert.equal(upload.digest, digest(fixture.files.get(upload.name)));
+    assert.equal(upload.size, fixture.files.get(upload.name).length);
+    assert.equal(upload.headers["Content-Length"], String(upload.size));
+    assert.equal(upload.duplex, "half");
+    assert.equal(upload.body.destroyed, true);
+    assert.equal(Buffer.isBuffer(upload.body), false);
+  }
+});
+
+test("should retry an interrupted upload with a fresh file stream and destroy the failed stream", async (t) => {
+  const fixture = await assetDirectory(t),
+    remote = githubFixture(fixture, { uploadFailures: 1 });
+  await publishVerifiedRelease(remote.client, {
+    directory: fixture.directory,
+    version: "1.2.0",
+    tag: "v1.2.0",
+    sha: SHA,
+    installerInspector: inspectInstallers,
+    runtimeInspector: async () => ({}),
+  });
+  assert.equal(remote.uploads.length, 7);
+  assert.notEqual(remote.uploads[0].body, remote.uploads[1].body);
+  assert.equal(remote.uploads[0].body.destroyed, true);
+  assert.equal(
+    remote.uploads[1].digest,
+    digest(fixture.files.get(remote.uploads[1].name)),
+  );
+});
 
 test("should publish exactly six verified files after the exact-source CI gate", async (t) => {
   const fixture = await assetDirectory(t),

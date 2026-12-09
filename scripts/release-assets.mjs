@@ -172,8 +172,9 @@ export async function downloadAsset({
           const handle = await open(tail, "w");
           let validHeaders = false;
           let count = 0;
+          let response;
           try {
-            const response = await fetchImpl(url, {
+            response = await fetchImpl(url, {
               headers: {
                 Range: `bytes=${start}-${segmentEnd}`,
                 "Accept-Encoding": "identity",
@@ -211,6 +212,8 @@ export async function downloadAsset({
             // A verified range may have a valid prefix after TLS interruption. Never print redirect URLs.
             if (count > segmentEnd - start + 1) validHeaders = false;
           } finally {
+            if (response && !response.bodyUsed)
+              await response.body?.cancel().catch(() => {});
             await handle.close();
           }
           if (validHeaders && count > 0) {
@@ -284,7 +287,8 @@ export function readZipEntries(data) {
     "ZIP 条目数量无效",
   );
   let offset = data.readUInt32LE(footer + 16);
-  const entries = new Map();
+  const metadata = new Map();
+  let totalSize = 0;
   for (let index = 0; index < count; index++) {
     assert(data.readUInt32LE(offset) === 0x02014b50, "ZIP 目录无效");
     const flags = data.readUInt16LE(offset + 8);
@@ -297,7 +301,7 @@ export function readZipEntries(data) {
     );
     const mode = data.readUInt32LE(offset + 38) >>> 16;
     assert(
-      !entries.has(name) &&
+      !metadata.has(name) &&
         !(flags & 1) &&
         [0, 8].includes(method) &&
         size <= 32 * 1024 ** 2,
@@ -307,6 +311,8 @@ export function readZipEntries(data) {
       !mode || [0, 0o100000, 0o040000].includes(mode & 0o170000),
       "ZIP 含链接或特殊文件",
     );
+    totalSize += size;
+    assert(totalSize <= 512 * 1024 ** 2, "ZIP 解压总大小超过预算");
     const local = data.readUInt32LE(offset + 42);
     assert(data.readUInt32LE(local) === 0x04034b50, "ZIP 本地头无效");
     const start =
@@ -315,15 +321,11 @@ export function readZipEntries(data) {
       data.readUInt16LE(local + 26) +
       data.readUInt16LE(local + 28);
     assert(start + compressed <= data.length, "ZIP 数据越界");
-    const contents =
-      method === 0
-        ? data.subarray(start, start + compressed)
-        : inflateRawSync(data.subarray(start, start + compressed), {
-            maxOutputLength: 32 * 1024 ** 2,
-          });
-    assert(contents.length === size, "ZIP 解压长度不符");
-    entries.set(name, {
-      contents,
+    metadata.set(name, {
+      start,
+      compressed,
+      method,
+      size,
       mode,
       directory:
         Boolean(mode & 0o040000) ||
@@ -334,6 +336,18 @@ export function readZipEntries(data) {
       length +
       data.readUInt16LE(offset + 30) +
       data.readUInt16LE(offset + 32);
+  }
+  const entries = new Map();
+  for (const [name, item] of metadata) {
+    const compressed = data.subarray(item.start, item.start + item.compressed);
+    const contents =
+      item.method === 0
+        ? compressed
+        : inflateRawSync(compressed, {
+            maxOutputLength: 32 * 1024 ** 2,
+          });
+    assert(contents.length === item.size, "ZIP 解压长度不符");
+    entries.set(name, { contents, mode: item.mode, directory: item.directory });
   }
   return entries;
 }

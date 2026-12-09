@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -127,18 +135,39 @@ export async function validateWindowsArchiveRuntime(
   { version, directory },
 ) {
   assert(process.platform === "win32", "Windows 部署包运行验收需要 Windows");
-  const temporary = await mkdtemp(path.join(directory, ".runtime-check-"));
-  for (const [name, entry] of entries) {
-    if (entry.directory) continue;
-    const target = path.join(temporary, ...name.split("/"));
+  const anchor = await realpath(directory);
+  const temporary = await mkdtemp(path.join(anchor, ".runtime-check-"));
+  try {
+    for (const [name, entry] of entries) {
+      if (entry.directory) continue;
+      const target = path.resolve(temporary, ...name.split("/"));
+      const relative = path.relative(temporary, target);
+      assert(
+        relative &&
+          !path.isAbsolute(relative) &&
+          relative !== ".." &&
+          !relative.startsWith(".." + path.sep),
+        "运行验收解包路径越界",
+      );
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, entry.contents, { flag: "wx" });
+    }
+    return await validatePackagedRuntime(temporary, { version });
+  } finally {
+    // Only remove the unique directory created by this invocation, after the
+    // runtime validator has stopped and reaped its own process.
     assert(
-      !path.relative(temporary, target).startsWith(".."),
-      "运行验收解包路径越界",
+      path.dirname(temporary) === anchor &&
+        path.basename(temporary).startsWith(".runtime-check-"),
+      "运行验收清理路径越界",
     );
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, entry.contents, { flag: "wx" });
+    assert(
+      !(await lstat(temporary)).isSymbolicLink() &&
+        (await realpath(temporary)) === temporary,
+      "运行验收目录被替换为链接",
+    );
+    await rm(temporary, { recursive: true });
   }
-  return validatePackagedRuntime(temporary, { version });
 }
 
 if (

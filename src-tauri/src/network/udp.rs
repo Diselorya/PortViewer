@@ -6,22 +6,18 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 use super::table::{query_rows, TableRow};
-use super::types::{EndpointIdentity, IpVersion, PortEntry, Protocol};
+use super::types::{EndpointIdentity, IpVersion, PortEntry, ProcessStatus, Protocol};
 use crate::error::AppResult;
-use crate::process::resolver::{ProcessInfo, ProcessResolver};
 
 unsafe impl TableRow for MIB_UDPROW_OWNER_PID {}
 unsafe impl TableRow for MIB_UDP6ROW_OWNER_PID {}
 
-pub fn scan_udp_v4(resolver: &ProcessResolver) -> AppResult<Vec<PortEntry>> {
+pub fn scan_udp_v4() -> AppResult<Vec<PortEntry>> {
     let rows = query_udp_v4_rows()?;
 
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let process = resolver.resolve(row.dwOwningPid);
-            make_entry(udp_v4_identity(&row), process)
-        })
+        .map(|row| make_entry(udp_v4_identity(&row)))
         .collect())
 }
 
@@ -38,15 +34,12 @@ fn query_udp_v4_rows() -> AppResult<Vec<MIB_UDPROW_OWNER_PID>> {
     })
 }
 
-pub fn scan_udp_v6(resolver: &ProcessResolver) -> AppResult<Vec<PortEntry>> {
+pub fn scan_udp_v6() -> AppResult<Vec<PortEntry>> {
     let rows = query_udp_v6_rows()?;
 
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let process = resolver.resolve(row.dwOwningPid);
-            make_entry(udp_v6_identity(&row), process)
-        })
+        .map(|row| make_entry(udp_v6_identity(&row)))
         .collect())
 }
 
@@ -63,7 +56,7 @@ fn query_udp_v6_rows() -> AppResult<Vec<MIB_UDP6ROW_OWNER_PID>> {
     })
 }
 
-fn make_entry(identity: EndpointIdentity, process: ProcessInfo) -> PortEntry {
+fn make_entry(identity: EndpointIdentity) -> PortEntry {
     PortEntry {
         protocol: identity.protocol,
         ip_version: identity.ip_version,
@@ -73,11 +66,11 @@ fn make_entry(identity: EndpointIdentity, process: ProcessInfo) -> PortEntry {
         remote_port: identity.remote_port,
         state: None,
         pid: identity.pid,
-        process_name: process.name,
-        process_path: process.path,
-        process_created_at: process.created_at,
-        process_status: process.status,
-        process_status_message: process.status_message,
+        process_name: None,
+        process_path: None,
+        process_created_at: None,
+        process_status: ProcessStatus::Unavailable,
+        process_status_message: None,
         service_manager: Default::default(),
         service_profile_ids: Vec::new(),
         attributions: Vec::new(),
@@ -135,25 +128,15 @@ mod tests {
 
     #[test]
     fn udp_entries_use_absent_remote_and_state_fields() {
-        let process = ProcessInfo {
-            name: None,
-            path: None,
-            created_at: None,
-            status: super::super::types::ProcessStatus::Exited,
-            status_message: Some("exited".to_string()),
-        };
-        let entry = make_entry(
-            EndpointIdentity {
-                protocol: Protocol::Udp,
-                ip_version: IpVersion::V6,
-                local_address: "::".to_string(),
-                local_port: 53,
-                remote_address: None,
-                remote_port: None,
-                pid: 100,
-            },
-            process,
-        );
+        let entry = make_entry(EndpointIdentity {
+            protocol: Protocol::Udp,
+            ip_version: IpVersion::V6,
+            local_address: "::".to_string(),
+            local_port: 53,
+            remote_address: None,
+            remote_port: None,
+            pid: 100,
+        });
         assert_eq!(entry.remote_address, None);
         assert_eq!(entry.remote_port, None);
         assert_eq!(entry.state, None);

@@ -62,7 +62,8 @@ describe("AboutDialog", () => {
     store.scanDurationMs = 17;
     store.scanIssues = ["IPv4 UDP 扫描失败"];
 
-    const text = render().text();
+    const wrapper = render();
+    const text = wrapper.text();
 
     expect(text).toContain(`PortViewer ${packageMetadata.version}`);
     expect(text).toContain("扫描范围: V6 Tcp 完整 · V6 Udp 完整");
@@ -71,7 +72,12 @@ describe("AboutDialog", () => {
     expect(text).toContain("显示/命中/总计: 1/1/2");
     expect(text).toContain("权限受限条目: 1");
     expect(text).toContain("部分失败范围: 1");
-    expect(text).toContain("应用默认不联网");
+    expect(wrapper.find(".about-dialog > p").text()).toContain(
+      "默认自动补充公开软件资料",
+    );
+    expect(wrapper.find(".about-dialog > p").text()).toContain(
+      "可关闭联网与对端名称解析",
+    );
     expect(text).not.toContain("C:\\node.exe");
   });
 

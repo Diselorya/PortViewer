@@ -24,7 +24,7 @@ import { analyzeConnection } from "../../domain/connectionRelation";
 import { facetValues, hasRemoteEndpoint } from "../../domain/portFacets";
 import { columnLabel, facetValueLabel } from "../../domain/portPresentation";
 import { calculateColumnWidths } from "../../domain/tableLayout";
-import { cellColor } from "../../domain/portColor";
+import { createColorResolver } from "../../domain/portColor";
 import { backendText, processStatusLabel, useI18n } from "../../i18n";
 import {
   entryKey,
@@ -81,17 +81,12 @@ const tableEntries = computed<TableRow[]>(() => {
   const exceptions = groupExceptions.value;
   for (const group of store.entryGroups) {
     const expanded = defaultExpanded !== exceptions.has(group.key);
-    const entry = group.entries[0];
     rows.push({
       __groupRow: true,
       key: "group:" + group.key,
-      label: entry
-        ? facetValues(entry, store.groupBy, store.displayFor)
-            .map((value) =>
-              facetValueLabel(store.groupBy!, value, locale.value),
-            )
-            .join(" + ")
-        : "",
+      label: group.values
+        .map((value) => facetValueLabel(store.groupBy!, value, locale.value))
+        .join(" + "),
       count: group.entries.length,
       expanded,
     });
@@ -231,13 +226,16 @@ function onColumnResize(event: { element: HTMLElement }) {
       columnWidths: { ...store.settings.columnWidths, [field]: width },
     });
 }
+const colors = computed(() => {
+  // Recompile for a new view/metadata snapshot while retaining all rule precedence.
+  void store.entries;
+  void store.serviceProfiles;
+  void store.hostContexts;
+  void locale.value;
+  return createColorResolver(store.settings.colorRules, store.displayFor);
+});
 function cellClass(entry: PortEntry, field: PortColumnField) {
-  const color = cellColor(
-    entry,
-    field,
-    store.settings.colorRules,
-    store.displayFor,
-  );
+  const color = colors.value.cellColor(entry, field);
   return color ? "conditional-" + color : "";
 }
 function actualName(entry: PortEntry) {

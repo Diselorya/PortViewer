@@ -5,7 +5,7 @@ import type {
   ServiceAttribution,
   ServiceManager,
 } from "../types/port";
-import type { AppLocale } from "../i18n";
+import type { AppLocale } from "../i18n/messages";
 
 const KIND_LABELS: Record<AttributionKind, string> = {
   DockerContainer: "Docker 容器",

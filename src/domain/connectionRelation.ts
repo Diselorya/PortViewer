@@ -1,5 +1,5 @@
-import type { AppLocale, TranslationKey } from "../i18n";
-import { translate } from "../i18n";
+import type { AppLocale, TranslationKey } from "../i18n/messages";
+import { translate } from "../i18n/messages";
 import type { PortEntry } from "../types/port";
 
 export type ConnectionRole =

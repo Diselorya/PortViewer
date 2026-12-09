@@ -6,7 +6,7 @@ import {
   translate,
   type AppLocale,
   type TranslationKey,
-} from "../i18n";
+} from "../i18n/messages";
 import type {
   AttributionConfidence,
   AttributionKind,
